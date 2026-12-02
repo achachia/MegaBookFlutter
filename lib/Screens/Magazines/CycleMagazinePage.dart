@@ -201,7 +201,128 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
   }
 
   // ================= CHAT =================
+  //
+  //
   Future<void> sendMessageToChat() async {
+    final text = chatController.text.trim();
+
+    if (text.isEmpty || isLoadingChat || selectedModel == null) return;
+
+    // Ajout du message utilisateur
+    final userMessage = {
+      "role": "user",
+      "content": text,
+    };
+
+    setState(() {
+      chatMessages.add(userMessage);
+      isLoadingChat = true;
+    });
+
+    chatController.clear();
+
+    try {
+      ////////////////////////////////////////////////////////////
+      /// CONTEXTE : HISTORIQUE LIMITÉ AUX 10 DERNIERS MESSAGES
+      ////////////////////////////////////////////////////////////
+
+      final systemPrompt = {
+        "role": "system",
+        "content": "Tu es un assistant spécialisé dans les magazines et "
+            "les ressources pédagogiques. Réponds clairement, "
+            "brièvement et de manière utile.",
+      };
+
+      final contextMessages = [
+        systemPrompt,
+        ...(chatMessages.length > 10
+            ? chatMessages.sublist(chatMessages.length - 10)
+            : chatMessages),
+      ];
+
+      ////////////////////////////////////////////////////////////
+      /// APPEL API MEGA BOOK
+      ////////////////////////////////////////////////////////////
+
+      final response = await http.post(
+        Uri.parse(
+          'https://backend-mega-book-theta.vercel.app/api/chat_bot_llm',
+        ),
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: json.encode({
+          "messages": contextMessages,
+          "model": selectedModel,
+        }),
+      );
+
+      ////////////////////////////////////////////////////////////
+      /// VÉRIFICATION DE LA RÉPONSE HTTP
+      ////////////////////////////////////////////////////////////
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'Erreur serveur : ${response.statusCode}',
+        );
+      }
+
+      final decoded = json.decode(response.body);
+
+      ////////////////////////////////////////////////////////////
+      /// RÉCUPÉRATION DE LA RÉPONSE SELON LE PROVIDER
+      ////////////////////////////////////////////////////////////
+
+      final String provider =
+          (decoded['provider'] ?? '').toString().toLowerCase();
+
+      String reply = '';
+
+      if (provider == 'groq' || provider == 'gemeni') {
+        reply = (decoded['content'] ?? '').toString();
+      } else if (provider == 'ollama cloud') {
+        reply = (decoded['message']?['content'] ?? '').toString();
+      } else {
+        // Compatibilité avec l'ancien format Mega Book
+        reply = (decoded['message']?['content'] ?? decoded['content'] ?? '')
+            .toString();
+      }
+
+      if (reply.trim().isEmpty) {
+        throw Exception('La réponse du modèle est vide.');
+      }
+
+      ////////////////////////////////////////////////////////////
+      /// AJOUT DE LA RÉPONSE IA
+      ////////////////////////////////////////////////////////////
+
+      if (!mounted) return;
+
+      setState(() {
+        chatMessages.add({
+          "role": "assistant",
+          "content": reply,
+        });
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        chatMessages.add({
+          "role": "assistant",
+          "content": "Erreur lors de la communication avec le serveur 😢",
+        });
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          isLoadingChat = false;
+        });
+      }
+    }
+  }
+
+  Future<void> sendMessageToChatBis() async {
     final text = chatController.text.trim();
     if (text.isEmpty || isLoadingChat) return;
 
@@ -216,7 +337,7 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
     try {
       final response = await http.post(
         Uri.parse(
-            'https://backend-mega-book-theta.vercel.app/api/chat_ollama_cloud'),
+            'https://backend-mega-book-theta.vercel.app/api/chat_bot_llm'),
         headers: {'Content-Type': 'application/json'},
         body: json.encode({
           "text": text,
@@ -425,17 +546,39 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
   }
 
   void goToPage(int index) {
+    // Vérifie que l'index demandé existe.
+    if (!mounted) return;
+
     _pageController.animateToPage(
       index,
       duration: const Duration(milliseconds: 350),
       curve: Curves.easeInOut,
     );
 
-    _miniSliderController.animateTo(
-      (index * 64.0) - (MediaQuery.of(context).size.width / 2) + 32,
-      duration: const Duration(milliseconds: 350),
-      curve: Curves.easeInOut,
-    );
+    // Centre la miniature sélectionnée, sans dépasser les limites du slider.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_miniSliderController.hasClients) return;
+
+      final targetOffset =
+          (index * 64.0) - (MediaQuery.of(context).size.width / 2) + 32;
+
+      final maxOffset = _miniSliderController.position.maxScrollExtent;
+      final safeOffset = targetOffset.clamp(0.0, maxOffset);
+
+      _miniSliderController.animateTo(
+        safeOffset,
+        duration: const Duration(milliseconds: 350),
+        curve: Curves.easeInOut,
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    _miniSliderController.dispose();
+    chatController.dispose();
+    super.dispose();
   }
 
   Widget buildLinearSlider(List<CycleMagazinePageImage> pages) {
@@ -489,12 +632,14 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
                 value: currentIndex.toDouble(),
                 min: 0,
                 max: (pages.length - 1).toDouble(),
-                divisions: pages.length - 1,
-                onChanged: (value) {
-                  setState(() {
-                    currentIndex = value.toInt();
-                  });
-                },
+                divisions: pages.length > 1 ? pages.length - 1 : null,
+                onChanged: pages.length > 1
+                    ? (value) {
+                        setState(() {
+                          currentIndex = value.toInt();
+                        });
+                      }
+                    : null,
                 onChangeEnd: (value) {
                   goToPage(value.toInt()); // 🔥 garde ta logique
                 },
@@ -547,7 +692,17 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
           }
 
           final images = snapshot.data!;
-          final currentImage = images[currentIndex];
+
+          if (images.isEmpty) {
+            return const Center(
+              child: Text("Aucune page disponible pour ce magazine."),
+            );
+          }
+
+          // Sécurise l'index si la liste de pages change.
+          if (currentIndex >= images.length) {
+            currentIndex = images.length - 1;
+          }
 
           return Stack(
             children: [
@@ -557,16 +712,62 @@ class _CycleMagazineImagesPageState extends State<CycleMagazineImagesPage> {
               Column(
                 children: [
                   Expanded(
-                    child: FutureBuilder<ImageProvider>(
-                      future: _getImageProvider(currentImage.urlImage),
-                      builder: (context, snap) {
-                        if (!snap.hasData) {
-                          return const Center(
-                              child: CircularProgressIndicator());
-                        }
+                    child: PageView.builder(
+                      controller: _pageController,
+                      itemCount: images.length,
+                      onPageChanged: (index) {
+                        if (!mounted) return;
 
-                        return PhotoView(
-                          imageProvider: snap.data!,
+                        setState(() {
+                          currentIndex = index;
+                        });
+
+                        // Synchronise également le mini-slider.
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (!mounted || !_miniSliderController.hasClients) {
+                            return;
+                          }
+
+                          final targetOffset = (index * 64.0) -
+                              (MediaQuery.of(context).size.width / 2) +
+                              32;
+
+                          final safeOffset = targetOffset.clamp(
+                            0.0,
+                            _miniSliderController.position.maxScrollExtent,
+                          );
+
+                          _miniSliderController.animateTo(
+                            safeOffset,
+                            duration: const Duration(milliseconds: 250),
+                            curve: Curves.easeInOut,
+                          );
+                        });
+                      },
+                      itemBuilder: (context, index) {
+                        return FutureBuilder<ImageProvider>(
+                          future: _getImageProvider(images[index].urlImage),
+                          builder: (context, snap) {
+                            if (snap.connectionState != ConnectionState.done) {
+                              return const Center(
+                                child: CircularProgressIndicator(),
+                              );
+                            }
+
+                            if (snap.hasError || !snap.hasData) {
+                              return const Center(
+                                child: Icon(
+                                  Icons.broken_image_outlined,
+                                  size: 48,
+                                  color: Colors.grey,
+                                ),
+                              );
+                            }
+
+                            return PhotoView(
+                              imageProvider: snap.data!,
+                            );
+                          },
                         );
                       },
                     ),

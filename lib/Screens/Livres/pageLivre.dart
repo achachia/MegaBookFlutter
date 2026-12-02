@@ -207,6 +207,125 @@ class _BookImagesPageState extends State<BookImagesPage> {
 
   Future<void> sendMessageToChat() async {
     final text = chatController.text.trim();
+
+    if (text.isEmpty || isLoadingChat || selectedModel == null) return;
+
+    // Ajout du message utilisateur
+    final userMessage = {
+      "role": "user",
+      "content": text,
+    };
+
+    setState(() {
+      chatMessages.add(userMessage);
+      isLoadingChat = true;
+    });
+
+    chatController.clear();
+
+    try {
+      ////////////////////////////////////////////////////////////
+      /// CONTEXTE : HISTORIQUE LIMITÉ AUX 10 DERNIERS MESSAGES
+      ////////////////////////////////////////////////////////////
+
+      final systemPrompt = {
+        "role": "system",
+        "content": "Tu es un assistant spécialisé dans les livres et "
+            "les ressources pédagogiques. Réponds clairement, "
+            "brièvement et de manière utile.",
+      };
+
+      final contextMessages = [
+        systemPrompt,
+        ...(chatMessages.length > 10
+            ? chatMessages.sublist(chatMessages.length - 10)
+            : chatMessages),
+      ];
+
+      ////////////////////////////////////////////////////////////
+      /// APPEL API MEGA BOOK
+      ////////////////////////////////////////////////////////////
+
+      final response = await http.post(
+        Uri.parse(
+          'https://backend-mega-book-theta.vercel.app/api/chat_bot_llm',
+        ),
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: json.encode({
+          "messages": contextMessages,
+          "model": selectedModel,
+        }),
+      );
+
+      ////////////////////////////////////////////////////////////
+      /// VÉRIFICATION DE LA RÉPONSE HTTP
+      ////////////////////////////////////////////////////////////
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'Erreur serveur : ${response.statusCode}',
+        );
+      }
+
+      final decoded = json.decode(response.body);
+
+      ////////////////////////////////////////////////////////////
+      /// RÉCUPÉRATION DE LA RÉPONSE SELON LE PROVIDER
+      ////////////////////////////////////////////////////////////
+
+      final String provider =
+          (decoded['provider'] ?? '').toString().toLowerCase();
+
+      String reply = '';
+
+      if (provider == 'groq' || provider == 'gemeni') {
+        reply = (decoded['content'] ?? '').toString();
+      } else if (provider == 'ollama cloud') {
+        reply = (decoded['message']?['content'] ?? '').toString();
+      } else {
+        // Compatibilité avec l'ancien format Mega Book
+        reply = (decoded['message']?['content'] ?? decoded['content'] ?? '')
+            .toString();
+      }
+
+      if (reply.trim().isEmpty) {
+        throw Exception('La réponse du modèle est vide.');
+      }
+
+      ////////////////////////////////////////////////////////////
+      /// AJOUT DE LA RÉPONSE IA
+      ////////////////////////////////////////////////////////////
+
+      if (!mounted) return;
+
+      setState(() {
+        chatMessages.add({
+          "role": "assistant",
+          "content": reply,
+        });
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        chatMessages.add({
+          "role": "assistant",
+          "content": "Erreur lors de la communication avec le serveur 😢",
+        });
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          isLoadingChat = false;
+        });
+      }
+    }
+  }
+
+  Future<void> sendMessageToChatBis() async {
+    final text = chatController.text.trim();
     if (text.isEmpty || isLoadingChat) return;
 
     setState(() {
@@ -217,8 +336,7 @@ class _BookImagesPageState extends State<BookImagesPage> {
     chatController.clear();
 
     final response = await http.post(
-      Uri.parse(
-          'https://backend-mega-book-theta.vercel.app/api/chat_ollama_cloud'),
+      Uri.parse('https://backend-mega-book-theta.vercel.app/api/chat_bot_llm'),
       headers: {'Content-Type': 'application/json'},
       body: json.encode({"text": text, "model": selectedModel}),
     );
@@ -444,15 +562,7 @@ class _BookImagesPageState extends State<BookImagesPage> {
 
     if (index < 0 || index >= images.length) return;
 
-    setState(() {
-      currentIndex = index;
-
-      if (currentIndexMax < index) {
-        currentIndexMax = index;
-      }
-    });
-
-    await updateCurrentPage();
+    goToPage(index);
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -797,29 +907,71 @@ class _BookImagesPageState extends State<BookImagesPage> {
 
   // ================= NAVIGATION =================
   void nextImage(int maxIndex) {
-    setState(() {
-      if (currentIndex < maxIndex) currentIndex++;
-    });
+    if (currentIndex < maxIndex) {
+      goToPage(currentIndex + 1);
+    }
   }
 
   void prevImage() {
-    setState(() {
-      if (currentIndex > 0) currentIndex--;
-    });
+    if (currentIndex > 0) {
+      goToPage(currentIndex - 1);
+    }
   }
 
   void goToPage(int index) {
-    _pageController.animateToPage(
-      index,
-      duration: const Duration(milliseconds: 350),
-      curve: Curves.easeInOut,
-    );
+    if (!mounted) return;
 
-    _miniSliderController.animateTo(
-      (index * 64.0) - (MediaQuery.of(context).size.width / 2) + 32,
-      duration: const Duration(milliseconds: 350),
-      curve: Curves.easeInOut,
-    );
+    final targetIndex = index < 0 ? 0 : index;
+
+    // Le PageController est maintenant relié au PageView.
+    if (_pageController.hasClients) {
+      _pageController.animateToPage(
+        targetIndex,
+        duration: const Duration(milliseconds: 350),
+        curve: Curves.easeInOut,
+      );
+    } else {
+      // Sécurité si la navigation est appelée avant le montage du PageView.
+      setState(() {
+        currentIndex = targetIndex;
+      });
+    }
+
+    // Le ScrollController du slider n'est animé que s'il est attaché.
+    if (_miniSliderController.hasClients) {
+      final maxScroll = _miniSliderController.position.maxScrollExtent;
+      final targetScroll =
+          (targetIndex * 64.0) - (MediaQuery.of(context).size.width / 2) + 32;
+
+      _miniSliderController.animateTo(
+        targetScroll.clamp(0.0, maxScroll),
+        duration: const Duration(milliseconds: 350),
+        curve: Curves.easeInOut,
+      );
+    }
+  }
+
+  // Synchronise l'index, la progression de lecture et le suivi API.
+  void _onPageChanged(int index) {
+    if (!mounted) return;
+
+    setState(() {
+      currentIndex = index;
+
+      if (currentIndexMax < index) {
+        currentIndexMax = index;
+      }
+    });
+
+    updateCurrentPage();
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    _miniSliderController.dispose();
+    chatController.dispose();
+    super.dispose();
   }
 
   Widget buildLinearSlider(List<BookPageImage> pages) {
@@ -870,18 +1022,22 @@ class _BookImagesPageState extends State<BookImagesPage> {
                 thumbColor: Colors.white,
               ),
               child: Slider(
-                value: currentIndex.toDouble(),
+                value: currentIndex.clamp(0, pages.length - 1).toDouble(),
                 min: 0,
                 max: (pages.length - 1).toDouble(),
-                divisions: pages.length - 1,
-                onChanged: (value) {
-                  setState(() {
-                    currentIndex = value.toInt();
-                  });
-                },
-                onChangeEnd: (value) {
-                  goToPage(value.toInt()); // 🔥 garde ta logique
-                },
+                divisions: pages.length > 1 ? pages.length - 1 : null,
+                onChanged: pages.length > 1
+                    ? (value) {
+                        setState(() {
+                          currentIndex = value.toInt();
+                        });
+                      }
+                    : null,
+                onChangeEnd: pages.length > 1
+                    ? (value) {
+                        goToPage(value.toInt()); // 🔥 garde ta logique
+                      }
+                    : null,
               ),
             ),
           ],
@@ -938,7 +1094,17 @@ class _BookImagesPageState extends State<BookImagesPage> {
           }
 
           final images = snapshot.data!;
-          final currentImage = images[currentIndex];
+
+          if (images.isEmpty) {
+            return const Center(
+              child: Text("Aucune page disponible pour ce livre."),
+            );
+          }
+
+          // Sécurise l'index si la liste reçue est plus courte.
+          if (currentIndex >= images.length) {
+            currentIndex = images.length - 1;
+          }
 
           return Stack(
             children: [
@@ -946,8 +1112,16 @@ class _BookImagesPageState extends State<BookImagesPage> {
               Column(
                 children: [
                   Expanded(
-                    child: PhotoView(
-                      imageProvider: NetworkImage(currentImage.urlImage),
+                    child: PageView.builder(
+                      controller: _pageController,
+                      itemCount: images.length,
+                      onPageChanged: _onPageChanged,
+                      itemBuilder: (context, index) {
+                        return PhotoView(
+                          key: ValueKey('book_page_$index'),
+                          imageProvider: NetworkImage(images[index].urlImage),
+                        );
+                      },
                     ),
                   ),
 

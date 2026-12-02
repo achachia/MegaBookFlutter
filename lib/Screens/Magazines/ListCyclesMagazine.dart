@@ -36,6 +36,14 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
   List<CycleMagazine> cycles = [];
   List<CycleMagazine> cyclesTemp = [];
 
+  // Pagination serveur : chargement progressif
+  static const int _pageSize = 20;
+  int _currentPage = 1;
+  int _totalDocuments = 0;
+  int _totalPages = 0;
+  bool _hasMore = true;
+  bool _isLoadingMore = false;
+
   List<String> selectedTypes = [];
   List<String> selectedYears = [];
 
@@ -44,9 +52,10 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
   @override
   void initState() {
     super.initState();
-    futureCyclesMagazine = fetchCyclesMagazine(widget.magazineId).then((data) {
+    futureCyclesMagazine =
+        fetchCyclesMagazine(widget.magazineId, page: 1).then((data) {
       cycles = data;
-      cyclesTemp = data;
+      cyclesTemp = List<CycleMagazine>.from(data);
       loadFilters(); // 🔥 charger filtres
       return data;
     });
@@ -114,9 +123,10 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
     await prefs.remove(filterKey);
 
     setState(() {
-      cycles = cyclesTemp;
+      cycles = List<CycleMagazine>.from(cyclesTemp);
       selectedTypes = [];
       selectedYears = [];
+      futureCyclesMagazine = Future.value(cycles);
     });
   }
 
@@ -281,7 +291,7 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
     try {
       final response = await http.post(
         Uri.parse(
-            'https://backend-mega-book-theta.vercel.app/api/listPagesByMagazine'),
+            'https://backend-mega-book-theta.vercel.app/api/getlistNumeroMagazinePaginated'),
         headers: {'Content-Type': 'application/json'},
         body: json.encode({"cycle_magazine_id": id}),
       );
@@ -530,21 +540,167 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
     }
   }
 
-  Future<List<CycleMagazine>> fetchCyclesMagazine(String keyMagazine) async {
+  Future<List<CycleMagazine>> fetchCyclesMagazine(
+    String keyMagazine, {
+    int page = 1,
+  }) async {
     final response = await http.post(
       Uri.parse(
           'https://backend-mega-book-theta.vercel.app/api/listNumeroMagazine'),
       headers: {'Content-Type': 'application/json'},
-      body: json.encode({"keyMagazine": keyMagazine}),
+      body: json.encode({
+        "keyMagazine": keyMagazine,
+        "type_app": "flutter_app",
+        "page": page,
+        "limit": _pageSize,
+      }),
     );
 
     if (response.statusCode == 200) {
-      final decoded = json.decode(response.body);
-      final list = decoded["listNumerosMagazine"] as List<dynamic>;
+      final decoded = json.decode(response.body) as Map<String, dynamic>;
+      final list = (decoded["listNumerosMagazine"] as List<dynamic>? ?? []);
+
+      // La réponse peut contenir les métadonnées dans "pagination"
+      // ou directement à la racine.
+      final pagination =
+          decoded["pagination"] as Map<String, dynamic>? ?? decoded;
+
+      _currentPage = (pagination["currentPage"] as num?)?.toInt() ?? page;
+      _totalDocuments =
+          (pagination["totalDocuments"] as num?)?.toInt() ?? _totalDocuments;
+      _totalPages = (pagination["totalPages"] as num?)?.toInt() ?? _totalPages;
+
+      _hasMore = pagination["hasNextPage"] is bool
+          ? pagination["hasNextPage"] as bool
+          : (_totalPages > 0
+              ? _currentPage < _totalPages
+              : list.length >= _pageSize);
+
       return list.map((e) => CycleMagazine.fromJson(e)).toList();
     } else {
-      throw Exception('Erreur de récupération des numeros des magazines');
+      throw Exception(
+        'Erreur de récupération des numéros des magazines (${response.statusCode})',
+      );
     }
+  }
+
+  /// Charge la page suivante sans effacer les cycles déjà affichés.
+  Future<void> _loadMoreCycles() async {
+    if (_isLoadingMore || !_hasMore) return;
+
+    setState(() => _isLoadingMore = true);
+
+    try {
+      final nextPage = _currentPage + 1;
+      final newCycles = await fetchCyclesMagazine(
+        widget.magazineId,
+        page: nextPage,
+      );
+
+      if (!mounted) return;
+
+      // Protection contre les doublons en cas de réponse API incorrecte.
+      final existingIds = cyclesTemp.map((cycle) => cycle.id).toSet();
+      final uniqueCycles =
+          newCycles.where((cycle) => !existingIds.contains(cycle.id)).toList();
+
+      cyclesTemp.addAll(uniqueCycles);
+
+      // Réappliquer les filtres déjà sélectionnés sur toutes les données chargées.
+      List<CycleMagazine> filtered = List<CycleMagazine>.from(cyclesTemp);
+
+      if (selectedTypes.isNotEmpty) {
+        filtered = filtered
+            .where((cycle) => selectedTypes.contains(cycle.type))
+            .toList();
+      }
+
+      if (selectedYears.isNotEmpty) {
+        filtered = filtered.where((cycle) {
+          final year = extractYear(cycle.periode);
+          return selectedYears
+              .any((selectedYear) => year.contains(selectedYear));
+        }).toList();
+      }
+
+      setState(() {
+        cycles = filtered;
+        futureCyclesMagazine = Future.value(filtered);
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Impossible de charger plus de numéros : $e'),
+            action: SnackBarAction(
+              label: 'Réessayer',
+              onPressed: _loadMoreCycles,
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingMore = false);
+      }
+    }
+  }
+
+  Widget _buildLoadMoreButton() {
+    if (_isLoadingMore) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Center(
+          child: Column(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 10),
+              Text('Chargement des numéros...'),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (!_hasMore) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: Text(
+            _totalDocuments > 0
+                ? 'Tous les numéros ont été chargés ($_totalDocuments).'
+                : 'Tous les numéros ont été chargés.',
+            style: TextStyle(color: Colors.grey.shade600),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 20),
+      child: Center(
+        child: ElevatedButton.icon(
+          onPressed: _loadMoreCycles,
+          icon: const Icon(Icons.expand_more),
+          label: Text(
+            _totalDocuments > 0
+                ? 'Charger plus (${cyclesTemp.length}/$_totalDocuments)'
+                : 'Charger plus de données',
+          ),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.deepPurple,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(
+              horizontal: 24,
+              vertical: 13,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -586,8 +742,24 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
             return Center(child: Text('Erreur : ${snapshot.error}'));
           }
           if (snapshot.data == null || snapshot.data!.isEmpty) {
-            return const Center(
-              child: Text('Aucun livre trouvé pour ce thème.'),
+            if (cyclesTemp.isEmpty) {
+              return const Center(
+                child: Text('Aucun livre trouvé pour ce thème.'),
+              );
+            }
+
+            return ListView(
+              padding: const EdgeInsets.all(20),
+              children: [
+                const SizedBox(height: 30),
+                const Center(
+                  child: Text('Aucun résultat pour les filtres sélectionnés.'),
+                ),
+                if (_hasMore) ...[
+                  const SizedBox(height: 20),
+                  Center(child: _buildLoadMoreButton()),
+                ],
+              ],
             );
           }
 
@@ -595,8 +767,14 @@ class _CyclesByMagazinePageState extends State<CyclesByMagazinePage> {
 
           return ListView.builder(
             padding: const EdgeInsets.all(12),
-            itemCount: cyclesMagazine.length,
+            itemCount:
+                cyclesMagazine.length + (_hasMore || _isLoadingMore ? 1 : 0),
             itemBuilder: (context, index) {
+              // Dernier élément : bouton "Charger plus" ou indicateur de chargement.
+              if (index == cyclesMagazine.length) {
+                return _buildLoadMoreButton();
+              }
+
               final cycle = cyclesMagazine[index];
 
               return InkWell(

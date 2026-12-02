@@ -31,6 +31,17 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
   List<Book> books = [];
   List<Book> booksTemp = [];
 
+  // Pagination serveur
+  static const int pageSize = 20;
+  int currentPage = 1;
+  int totalPages = 1;
+  int totalDocuments = 0;
+  bool hasMoreBooks = true;
+  bool isLoadingMoreBooks = false;
+  String? paginationError;
+
+  final ScrollController _booksScrollController = ScrollController();
+
   List<String> selectedYears = [];
   List<String> selectedLangues = [];
   List<String> selectedAuthors = [];
@@ -46,14 +57,104 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
   @override
   void initState() {
     super.initState();
-    futureBooks = fetchBooks(widget.theme).then((data) {
-      books = data;
-      booksTemp = data;
-      loadFilters(); // 🔥 charger filtres
+    futureBooks = fetchBooks(widget.theme, page: 1).then((data) {
+      if (mounted) {
+        setState(() {
+          books = data;
+          booksTemp = List<Book>.from(data);
+        });
+        loadFilters(); // charger les filtres sauvegardés
+      }
       return data;
     });
+
+    _booksScrollController.addListener(_onBooksScroll);
     // futureBooks = fetchBooks(widget.theme);
     loadFavorites();
+  }
+
+  @override
+  void dispose() {
+    _booksScrollController.removeListener(_onBooksScroll);
+    _booksScrollController.dispose();
+    super.dispose();
+  }
+
+  void _onBooksScroll() {
+    if (!_booksScrollController.hasClients ||
+        isLoadingMoreBooks ||
+        !hasMoreBooks) {
+      return;
+    }
+
+    final position = _booksScrollController.position;
+    if (position.pixels >= position.maxScrollExtent - 350) {
+      loadMoreBooks();
+    }
+  }
+
+  Future<void> loadMoreBooks() async {
+    if (isLoadingMoreBooks || !hasMoreBooks) return;
+
+    final nextPage = currentPage + 1;
+
+    setState(() {
+      isLoadingMoreBooks = true;
+      paginationError = null;
+    });
+
+    try {
+      final newBooks = await fetchBooks(widget.theme, page: nextPage);
+
+      if (!mounted) return;
+
+      // Protection contre les doublons si l'API renvoie un document déjà chargé.
+      final existingIds = booksTemp.map((book) => book.id).toSet();
+      final uniqueBooks =
+          newBooks.where((book) => !existingIds.contains(book.id)).toList();
+
+      setState(() {
+        booksTemp.addAll(uniqueBooks);
+        _applyCurrentFiltersWithoutSetState();
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          paginationError = e.toString();
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          isLoadingMoreBooks = false;
+        });
+      }
+    }
+  }
+
+  void _applyCurrentFiltersWithoutSetState() {
+    List<Book> filtered = List<Book>.from(booksTemp);
+
+    if (selectedYears.isNotEmpty) {
+      filtered = filtered
+          .where((book) => selectedYears.contains(book.year.toString()))
+          .toList();
+    }
+
+    if (selectedAuthors.isNotEmpty) {
+      filtered = filtered
+          .where((book) => selectedAuthors.contains(book.auteur))
+          .toList();
+    }
+
+    if (selectedLangues.isNotEmpty) {
+      filtered = filtered
+          .where((book) => selectedLangues.contains(book.langue))
+          .toList();
+    }
+
+    books = filtered;
+    futureBooks = Future.value(books);
   }
 
   Future<void> loadFilters() async {
@@ -80,10 +181,11 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
     await prefs.remove(filterKey);
 
     setState(() {
-      books = booksTemp;
+      books = List<Book>.from(booksTemp);
       selectedAuthors = [];
       selectedYears = [];
       selectedLangues = [];
+      futureBooks = Future.value(books);
     });
   }
 
@@ -296,8 +398,13 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
 
     setState(() {
       books = filtered;
-      futureBooks = Future.value(filtered); // ✅ IMPORTANT
+      futureBooks = Future.value(filtered);
     });
+    saveFilters(
+      authors: selectedAuthors,
+      years: selectedYears,
+      langues: selectedLangues,
+    );
   }
 
   ////////////////////////////////////////////////////////////
@@ -336,21 +443,49 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
     }
   }
 
-  Future<List<Book>> fetchBooks(String theme) async {
+  Future<List<Book>> fetchBooks(
+    String theme, {
+    int page = 1,
+  }) async {
     final response = await http.post(
       Uri.parse(
-          'https://backend-mega-book-theta.vercel.app/api/listLivresBytheme'),
+          'https://backend-mega-book-theta.vercel.app/api/getlistLivresBythemePaginated'),
       headers: {'Content-Type': 'application/json'},
-      body: json.encode({"keyTheme": theme}),
+      body: json.encode({
+        "keyTheme": theme,
+        "page": page,
+        "limit": pageSize,
+      }),
     );
 
     if (response.statusCode == 200) {
       final decoded = json.decode(response.body);
-      final list = decoded["listLivres"] as List<dynamic>;
+
+      if (decoded["reponse"] == false) {
+        throw Exception(decoded["message"] ?? "Erreur API");
+      }
+
+      final list = (decoded["listLivres"] as List<dynamic>? ?? []);
+      final pagination = decoded["pagination"] as Map<String, dynamic>? ?? {};
+
+      if (mounted) {
+        setState(() {
+          currentPage = (pagination["currentPage"] as num?)?.toInt() ?? page;
+          totalPages = (pagination["totalPages"] as num?)?.toInt() ?? page;
+          totalDocuments = (pagination["totalDocuments"] as num?)?.toInt() ??
+              (decoded["totalDocuments"] as num?)?.toInt() ??
+              totalDocuments;
+          hasMoreBooks =
+              pagination["hasNextPage"] as bool? ?? (currentPage < totalPages);
+        });
+      }
+
       return list.map((e) => Book.fromJson(e)).toList();
-    } else {
-      throw Exception('Erreur de récupération des livres');
     }
+
+    throw Exception(
+      'Erreur de récupération des livres (${response.statusCode})',
+    );
   }
 
   void _showActionSheet(BuildContext context, Book book) {
@@ -639,20 +774,88 @@ class _BooksByThemePageState extends State<BooksByThemePage> {
                 ),
               );
             }
-            if (snapshot.data == null || snapshot.data!.isEmpty) {
-              return const Center(
+            if (books.isEmpty) {
+              return Center(
                 child: Text(
-                  'Aucun livre trouvé pour ce thème.',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+                  booksTemp.isEmpty
+                      ? 'Aucun livre trouvé pour ce thème.'
+                      : 'Aucun livre ne correspond aux filtres sélectionnés.',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w500,
+                  ),
+                  textAlign: TextAlign.center,
                 ),
               );
             }
 
-            final books = snapshot.data!;
             return ListView.builder(
+              controller: _booksScrollController,
               padding: const EdgeInsets.all(16),
-              itemCount: books.length,
+              itemCount: books.length +
+                  ((hasMoreBooks ||
+                          isLoadingMoreBooks ||
+                          paginationError != null)
+                      ? 1
+                      : 0),
               itemBuilder: (context, index) {
+                if (index >= books.length) {
+                  if (paginationError != null) {
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 18),
+                      child: Column(
+                        children: [
+                          Text(
+                            'Erreur de chargement : $paginationError',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.red),
+                          ),
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            onPressed:
+                                isLoadingMoreBooks ? null : loadMoreBooks,
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Réessayer'),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  if (isLoadingMoreBooks) {
+                    return const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 22),
+                      child: Center(child: CircularProgressIndicator()),
+                    );
+                  }
+
+                  if (hasMoreBooks) {
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 18),
+                      child: Center(
+                        child: OutlinedButton.icon(
+                          onPressed: loadMoreBooks,
+                          icon: const Icon(Icons.expand_more),
+                          label: Text(
+                              'Charger plus (${booksTemp.length}/$totalDocuments)'),
+                        ),
+                      ),
+                    );
+                  }
+
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 20),
+                    child: Center(
+                      child: Text(
+                        totalDocuments > 0
+                            ? 'Tous les livres sont chargés (${booksTemp.length}/$totalDocuments).'
+                            : 'Tous les livres sont chargés.',
+                        style: TextStyle(color: Colors.grey[600]),
+                      ),
+                    ),
+                  );
+                }
+
                 final book = books[index];
                 return Card(
                   shape: RoundedRectangleBorder(
